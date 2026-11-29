@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,12 @@ import yaml
 
 from pipeline_common import preprocessing_input_root
 from pipeline_common import width_output_root
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from v21.tools.gripper_roi import RotationAngleDetector
 
 STATE_KEY = "observation.state"
 ARM_ORDER = ("right", "left")
@@ -101,6 +108,8 @@ class ArmBinding:
     mvs_name: str
     mvs_serial: str
     video_key: str
+    measurement: str = "marker_center_distance"
+    feature_name: str = "width_m"
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -111,7 +120,9 @@ def load_yaml(path: Path) -> dict[str, Any]:
     return value
 
 
-def resolve_bindings(config: dict[str, Any], info: dict[str, Any]) -> list[ArmBinding]:
+def resolve_bindings(
+    config: dict[str, Any], info: dict[str, Any], calibration_root: Path | None = None
+) -> list[ArmBinding]:
     robot = config.get("robot")
     arms = robot.get("arms") if isinstance(robot, dict) else None
     cameras = robot.get("mvs") if isinstance(robot, dict) else None
@@ -154,7 +165,25 @@ def resolve_bindings(config: dict[str, Any], info: dict[str, Any]) -> list[ArmBi
             if len(matches) != 1:
                 raise ValueError(f"Expected one {pose_source}.{component} state field, found {len(matches)}")
             indices.append(matches[0])
-        result.append(ArmBinding(role, tuple(indices), gripper_id, mvs_name, serial, f"observation.images.mvs_{serial}"))
+        candidates = []
+        if calibration_root is not None:
+            candidates.append(calibration_root / "assets/calibration" / f"{gripper_id}.yaml")
+        candidates.append(Path(__file__).resolve().parents[1] / "calibration/grippers" / gripper_id / "calibration.yaml")
+        calibration_path = next((path for path in candidates if path.is_file()), None)
+        calibration = load_yaml(calibration_path) if calibration_path is not None else {}
+        measurement = calibration.get("measurement", "marker_center_distance")
+        if measurement == "marker_center_distance":
+            feature_name = "width_m"
+        elif measurement == "marker_rotation_angle":
+            feature_name = calibration.get("rotation", {}).get("feature_name", "opening_angle_rad")
+            if feature_name != "opening_angle_rad":
+                raise ValueError(f"Unsupported angle feature {feature_name!r} in {calibration_path}")
+        else:
+            raise ValueError(f"Unsupported gripper measurement {measurement!r} in {calibration_path}")
+        result.append(ArmBinding(
+            role, tuple(indices), gripper_id, mvs_name, serial,
+            f"observation.images.mvs_{serial}", measurement, feature_name,
+        ))
         pose_sources.append(pose_source)
     if len(pose_sources) != len(set(pose_sources)):
         raise ValueError("Multiple arms cannot share one pose_source")
@@ -286,8 +315,12 @@ def load_detector(
         raise ValueError(f"Camera calibration identity mismatch: {camera_path}")
     if gripper_yaml.get("gripper_id") != binding.gripper_id:
         raise ValueError(f"Gripper calibration identity mismatch: {gripper_path}")
-    if gripper_yaml.get("measurement") != "marker_center_distance" or gripper_yaml.get("units") != "m":
-        raise ValueError(f"Gripper calibration must measure marker_center_distance in meters: {gripper_path}")
+    measurement = gripper_yaml.get("measurement", "marker_center_distance")
+    if measurement not in {"marker_center_distance", "marker_rotation_angle"}:
+        raise ValueError(f"Unsupported gripper measurement type {measurement!r}: {gripper_path}")
+    expected_units = "m" if measurement == "marker_center_distance" else "rad"
+    if gripper_yaml.get("units", "m") != expected_units:
+        raise ValueError(f"Gripper calibration must measure {measurement} in {expected_units}: {gripper_path}")
     if str(gripper_yaml.get("source", {}).get("camera_serial")) != binding.mvs_serial:
         raise ValueError(f"Gripper and MVS calibration mismatch: {gripper_path}")
     if camera_yaml.get("camera_model", {}).get("type") != "opencv_fisheye":
@@ -310,7 +343,13 @@ def load_detector(
     )
     if marker_config[1] == marker_config[2] or not np.isfinite(marker_config[3]) or marker_config[3] <= 0:
         raise ValueError(f"Invalid marker configuration: {gripper_path}")
-    return roi, WidthDetector(local_camera, distortion, marker_config)
+    if measurement == "marker_center_distance":
+        detector = WidthDetector(local_camera, distortion, marker_config)
+    else:
+        detector = RotationAngleDetector(
+            local_camera, distortion, marker_config, gripper_yaml,
+        )
+    return roi, detector
 
 
 def measure_video(path: Path, length: int, frame_size: tuple[int, int], roi: tuple[int, int, int, int], detector: WidthDetector) -> np.ndarray:
@@ -329,7 +368,8 @@ def measure_video(path: Path, length: int, frame_size: tuple[int, int], roi: tup
                 raise ValueError(f"Video has more frames than Parquet: {path}")
             if (frame.shape[1], frame.shape[0]) != frame_size:
                 raise ValueError(f"Video frame size differs from metadata: {path}")
-            value = detector.measure(cv2.cvtColor(frame[y:y + height, x:x + width], cv2.COLOR_BGR2RGB))
+            measured = detector.measure(cv2.cvtColor(frame[y:y + height, x:x + width], cv2.COLOR_BGR2RGB))
+            value = measured[0] if isinstance(measured, tuple) else measured
             if value is not None:
                 values[count] = value
             count += 1
@@ -374,7 +414,7 @@ def output_names(names: list[str], bindings: list[ArmBinding]) -> list[str]:
     result: list[str] = []
     for binding in bindings:
         result.extend(names[index] for index in binding.pose_indices)
-        result.append(f"{binding.gripper_id}.width_m")
+        result.append(f"{binding.gripper_id}.{binding.feature_name}")
     result.extend(name for index, name in enumerate(names) if index not in pose_indices)
     return result
 
@@ -383,7 +423,7 @@ def add_or_overwrite(state: np.ndarray, widths: dict[str, np.ndarray], bindings:
     if mode == "overwrite":
         result = state.copy()
         for binding in bindings:
-            name = f"{binding.gripper_id}.width_m"
+            name = f"{binding.gripper_id}.{binding.feature_name}"
             matches = [index for index, value in enumerate(names) if value == name]
             if len(matches) != 1:
                 raise ValueError(f"mode=overwrite requires exactly one state field {name!r}; found {len(matches)}")
@@ -444,7 +484,7 @@ def convert(
         raise ValueError("Only LeRobot v2.1 datasets are supported")
     config_path = find_acquisition_config(source)
     config = load_yaml(config_path)
-    bindings = resolve_bindings(config, info)
+    bindings = resolve_bindings(config, info, source)
     if roi_xywh is not None and len(bindings) != 1:
         raise ValueError("A pipeline roi_xywh override requires a single-arm dataset")
     names = info["features"][STATE_KEY]["names"]
@@ -454,13 +494,14 @@ def convert(
     if mode not in {"add", "overwrite"}:
         raise ValueError("preprocessing.add_gripper_width.mode must be add or overwrite")
     for binding in bindings:
-        count = names.count(f"{binding.gripper_id}.width_m")
+        feature = f"{binding.gripper_id}.{binding.feature_name}"
+        count = names.count(feature)
         if mode == "overwrite" and count != 1:
-            raise ValueError(f"mode=overwrite requires one {binding.gripper_id}.width_m field; found {count}")
+            raise ValueError(f"mode=overwrite requires one {feature} field; found {count}")
         if mode == "add" and count:
-            raise ValueError(f"mode=add cannot add existing {binding.gripper_id}.width_m field")
-    if mode == "add" and any(name.endswith(".width_m") for name in names):
-        raise ValueError("mode=add does not support an input that already contains gripper width fields")
+            raise ValueError(f"mode=add cannot add existing {feature} field")
+    if mode == "add" and any(name.endswith((".width_m", ".opening_angle_rad")) for name in names):
+        raise ValueError("mode=add does not support an input that already contains gripper measurement fields")
     detectors = {
         binding.gripper_id: load_detector(source, config, info, binding, roi_xywh)
         for binding in bindings
@@ -491,6 +532,8 @@ def convert(
                 measured = measure_video(video, length, frame_size, *detectors[binding.gripper_id])
                 widths[binding.gripper_id], missing = interpolate(measured, index, binding.gripper_id)
                 episode_report["grippers"][binding.gripper_id] = {
+                    "measurement": binding.measurement,
+                    "feature_name": binding.feature_name,
                     "detected": length - missing, "interpolated": missing, "frames": length,
                 }
             state = state_array(table, width)
@@ -506,7 +549,7 @@ def convert(
                     f"{binding.role}: detected={values['detected']}/{values['frames']} "
                     f"({rate:.1f}%), interpolated={values['interpolated']}"
                 )
-            print(f"[{number}/{len(episodes)}] width episode {index:06d}({' | '.join(details)})", flush=True)
+            print(f"[{number}/{len(episodes)}] gripper episode {index:06d}({' | '.join(details)})", flush=True)
 
         final_names = names if mode == "overwrite" else output_names(names, bindings)
         new_info = copy.deepcopy(info)
@@ -535,7 +578,7 @@ def convert(
                 f"({rate:.1f}%), interpolated={interpolated}",
                 flush=True,
             )
-        print(f"Added gripper widths to {output}: mode={mode}, episodes={len(episodes)}")
+        print(f"Added gripper measurements to {output}: mode={mode}, episodes={len(episodes)}")
         return output
     finally:
         if stage.exists():

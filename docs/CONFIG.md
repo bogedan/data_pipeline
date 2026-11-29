@@ -73,8 +73,8 @@ preprocessing:
 | `mode` | 只支持 `add` 或 `overwrite`。 |
 | `overwrite` | `true` 时原子替换已有输出；`false` 时已有输出会报错。 |
 
-`add` 在 `observation.state` 中新增每个夹爪的 `width_m` 字段；源数据已有该字段时会报错。
-`overwrite` 要求每个夹爪已经有且只有一个 `width_m` 字段，并替换其值。采集配置、相机配置、
+`add` 按夹爪标定类型新增 `width_m` 或 `opening_angle_rad` 字段；源数据已有对应字段时会报错。
+`overwrite` 要求每个夹爪已经有且只有一个对应测量字段，并替换其值。旧的中心距标定保持米制 `width_m`；`marker_rotation_angle` 标定使用弧度制 `opening_angle_rad`。采集配置、相机配置、
 ROI 和夹爪标定均从输入数据集的 `assets` 读取。
 
 ## source

@@ -61,6 +61,19 @@ def main() -> None:
             continue
         with calibration_path.open(encoding="utf-8") as stream:
             calibration = yaml.safe_load(stream)
+        if calibration.get("measurement", "marker_center_distance") == "marker_rotation_angle":
+            rotation = calibration.get("rotation", {})
+            if calibration.get("units") != "rad" or rotation.get("feature_name", "opening_angle_rad") != "opening_angle_rad":
+                errors.append(f"Invalid marker rotation angle calibration: {calibration_path}")
+            calibration_values[layout.role] = {
+                "measurement": "marker_rotation_angle",
+                "units": calibration.get("units"),
+                "max_opening_rad": {
+                    side: model.get("max_opening_rad")
+                    for side, model in rotation.get("markers", {}).items()
+                },
+            }
+            continue
         distance_section_name = str(gripper_config.get("distance_section", "distance"))
         radians_section_name = str(gripper_config.get("radians_section", "width_to_rad"))
         distance_values = calibration.get(distance_section_name)
@@ -80,6 +93,7 @@ def main() -> None:
             )
             radians_values = None
         calibration_values[layout.role] = {
+            "measurement": "marker_center_distance",
             "input_distance": distance_values,
             "output_radians": radians_values,
         }

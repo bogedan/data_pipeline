@@ -38,9 +38,9 @@ episode 最后一帧没有未来观测，因此重复最后一个 pose，以保�
 
 ```text
 00_merge_datasets.py             合并兼容的 LeRobot v2.1 原始数据集并重建索引
-01_add_gripper_width.py          从 assets 读取配置和标定，离线识别并插值夹爪宽度
+01_add_gripper_width.py          从 assets 读取配置和标定，离线计算并插值夹爪测量值
 02_inspect_source.py             检查预处理后的 metadata、parquet、视频和外部程序
-03_convert_trajectories.py       quaternion -> column rot6d，width_m -> angle_rad，构造 action
+03_convert_trajectories.py       quaternion -> column rot6d，米制宽度映射或弧度直通，构造 action
 04_smooth_trajectories.py        平滑 TCP 平移和 SO(3) 旋转；不改帧数、不平滑夹爪
 05_limit_tcp_steps.py            用原始轨迹的可配置百分位数限制相邻 TCP 位移/旋转
 06_trim_static_segments.py       在处理后轨迹上裁掉首尾长静止段，重建索引/action

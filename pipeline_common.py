@@ -168,7 +168,21 @@ def resolve_arm_layouts(config: dict[str, Any], info: dict[str, Any]) -> list[Ar
             if len(matches) != 1:
                 raise ValueError(f"Expected one {pose_source} field for {component}, found {matches}")
             pose_indices.append(matches[0])
-        gripper_name = f"{gripper_id}.width_m"
+        calibration_path = gripper_calibration_path(config, gripper_id)
+        if not calibration_path.is_file():
+            raise FileNotFoundError(f"Missing gripper calibration file: {calibration_path}")
+        with calibration_path.open(encoding="utf-8") as stream:
+            calibration = yaml.safe_load(stream)
+        measurement = calibration.get("measurement", "marker_center_distance")
+        if measurement == "marker_center_distance":
+            feature_name = "width_m"
+        elif measurement == "marker_rotation_angle":
+            feature_name = calibration.get("rotation", {}).get("feature_name", "opening_angle_rad")
+            if feature_name != "opening_angle_rad":
+                raise ValueError(f"Unsupported angle feature {feature_name!r}: {calibration_path}")
+        else:
+            raise ValueError(f"Unsupported gripper measurement {measurement!r}: {calibration_path}")
+        gripper_name = f"{gripper_id}.{feature_name}"
         if names.count(gripper_name) != 1:
             raise ValueError(f"Expected one state field {gripper_name!r}")
         source_video_key = f"observation.images.mvs_{serial}"
@@ -332,11 +346,20 @@ def quaternion_to_matrix(quaternion: np.ndarray, order: str = "xyzw") -> np.ndar
 def map_gripper(values: np.ndarray, config: dict[str, Any], gripper_id: str) -> np.ndarray:
     values = np.asarray(values, dtype=np.float32)
     mapping = config["trajectory"]["gripper"]
-    if mapping.get("mapping", "linear") != "linear":
-        raise ValueError("Only trajectory.gripper.mapping=linear is currently supported")
     calibration_path = gripper_calibration_path(config, gripper_id)
     with calibration_path.open(encoding="utf-8") as stream:
         calibration = yaml.safe_load(stream)
+    measurement = calibration.get("measurement", "marker_center_distance")
+    if measurement == "marker_rotation_angle":
+        if calibration.get("units") != "rad":
+            raise ValueError(f"Angle gripper calibration must use radians: {calibration_path}")
+        if not np.isfinite(values).all():
+            raise ValueError("Angle gripper measurements contain NaN or infinity")
+        return values.astype(np.float32)
+    if measurement != "marker_center_distance":
+        raise ValueError(f"Unsupported gripper measurement {measurement!r}: {calibration_path}")
+    if mapping.get("mapping", "linear") != "linear":
+        raise ValueError("Only trajectory.gripper.mapping=linear is currently supported for width measurements")
     distance_section_name = str(mapping.get("distance_section", "distance"))
     radians_section_name = str(mapping.get("radians_section", "width_to_rad"))
     if distance_section_name not in calibration:
